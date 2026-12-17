@@ -105,6 +105,7 @@ def save_outputs(
     df = pd.DataFrame(diverse)
     col_order = [
         'rank', 'sequence', 'amp_score', 'cpp_score', 'combined_score',
+        'amp_score_raw', 'cpp_score_raw', 'combined_score_raw',
         'cluster', 'length', 'molecular_weight', 'pI', 'instability_index',
         'GRAVY', 'aromaticity', 'aliphatic_index', 'boman_index',
         'ww_hydrophobicity', 'net_charge', 'hydrophobic_moment',
@@ -231,7 +232,7 @@ def main():
             train_amp_classifier, train_cpp_classifier, train_generator
         )
 
-        predict_amp, amp_train_pos = train_amp_classifier(
+        predict_amp_cal, predict_amp_raw, amp_train_pos = train_amp_classifier(
             amp_pos_path=data_cfg['amp_pos_path'],
             amp_neg_path=data_cfg.get('amp_neg_path'),
             output_dir=output_dir,
@@ -242,7 +243,7 @@ def main():
         with open(os.path.join(output_dir, 'amp_metrics.json')) as f:
             metrics_amp = json.load(f)
 
-        predict_cpp = train_cpp_classifier(
+        predict_cpp_cal, predict_cpp_raw = train_cpp_classifier(
             cpp_path=data_cfg['cpp_path'],
             cpp_neg_path=data_cfg.get('cpp_neg_path'),
             output_dir=output_dir,
@@ -254,12 +255,39 @@ def main():
             metrics_cpp = json.load(f)
 
         # ── Phase 4: Train CVAE ───────────────────────────────────────────
+        # CORE DESIGN: the generator trains on the FULL positive pool
+        # (amp_gen_path / cpp_gen_path), NOT the classifier's train split.
+        # amp_train_pos above is a 3:1-matched subsample (~700 sequences
+        # after splitting); the generator pool is ~9,800. Loading these
+        # explicitly here — rather than reusing amp_train_pos — is the
+        # fix for the bug where the CVAE was silently trained on 1,005
+        # positives instead of 9,205.
+        from data.loader import load_generator_positives
+
+        amp_gen_seqs = load_generator_positives(
+            data_cfg['amp_gen_path'],
+            min_len=data_cfg.get('amp_min_len', 5),
+            max_len=data_cfg.get('amp_max_len', 50),
+        )
+        cpp_gen_seqs = load_generator_positives(
+            data_cfg['cpp_gen_path'],
+            min_len=data_cfg.get('cpp_min_len', 5),
+            max_len=data_cfg.get('cpp_max_len', 30),
+        )
+        combined_gen_seqs = sorted(set(amp_gen_seqs) | set(cpp_gen_seqs))
+        logger.info(
+            "Generator training pool — AMP: %d  CPP: %d  combined unique: %d",
+            len(amp_gen_seqs), len(cpp_gen_seqs), len(combined_gen_seqs),
+        )
+
         generator = train_generator(
-            amp_train_positives=amp_train_pos,
+            seqs=combined_gen_seqs,
             generator_cfg=gen_cfg,
             seed=seed,
         )
-        amp_training_seqs = amp_train_pos['sequence'].tolist()
+        # Baseline for "training_positives" population in score_comparison —
+        # real experimentally-validated AMPs (not the CVAE's blended pool).
+        amp_training_seqs = amp_gen_seqs
 
     else:
         # Load pre-trained models (implement serialisation as needed)
@@ -269,11 +297,21 @@ def main():
         )
 
     # ── Phase 5: Generate and optimise ────────────────────────────────────
+    # Steering (softmax seed selection, mutant scoring) uses raw scores —
+    # calibration on a small validation split can collapse to a coarse
+    # step function (see models/classifier.py train_predictor() docstring
+    # and val_calibrated_unique_scores/val_raw_unique_scores in
+    # amp_metrics.json/cpp_metrics.json). generate_and_optimise() recomputes
+    # calibrated scores internally, once, on the final deduplicated pool —
+    # everything it returns is already on the calibrated scale that
+    # filters.min_amp_score/min_cpp_score below were written for.
     from generation.pipeline import generate_and_optimise
     candidates = generate_and_optimise(
         generator=generator,
-        predict_amp=predict_amp,
-        predict_cpp=predict_cpp,
+        predict_amp_raw=predict_amp_raw,
+        predict_cpp_raw=predict_cpp_raw,
+        predict_amp_cal=predict_amp_cal,
+        predict_cpp_cal=predict_cpp_cal,
         n_initial=gen_run.get('n_initial', 3000),
         n_optimise_rounds=gen_run.get('n_optimise_rounds', 5),
         top_k=gen_run.get('top_k', 300),
@@ -284,6 +322,9 @@ def main():
     )
 
     # ── Phase 6: Biological filters ───────────────────────────────────────
+    # filters.min_amp_score / min_cpp_score now correctly threshold the
+    # CALIBRATED probability — candidates was scored with predict_*_cal
+    # inside generate_and_optimise's final step. 0.50 means what it says.
     from filters.biological import FilterConfig, apply_biological_filters, relax_and_refilter
     filter_config = FilterConfig.from_dict(filt_cfg)
     passed = apply_biological_filters(candidates, filter_config)
@@ -305,22 +346,76 @@ def main():
         top_per_cluster=div_cfg.get('top_per_cluster', 4),
         seed=seed,
     )
+    # No further recompute needed here: amp_score/cpp_score/combined_score
+    # on `diverse` are already calibrated — they were calibrated inside
+    # generate_and_optimise and untouched by filtering/clustering since.
+    # cluster_and_select() (called by apply_diversity_control above) already
+    # sorts `diverse` by combined_score and assigns `rank` — nothing left to do.
 
     # ── Phase 8: Evaluation ───────────────────────────────────────────────
+    # Calibrated functions used here — this is reporting, not search.
     from training.evaluate import compare_score_distributions, novelty_report
+    from data.loader import load_negative_sequences
     generated_seqs_all = list(set(c[0] for c in candidates))
+
+    # The classifier's own true negatives (DBAASP, MIC>=256 ug/mL against
+    # >=3 species — same file used as amp_neg_path for classifier training).
+    # Direct check on classifier separation: if this population's amp_mean
+    # isn't clearly lower than training_positives, the classifier doesn't
+    # separate its own training classes, independent of anything about
+    # generation or calibration.
+    amp_training_neg_seqs = load_negative_sequences(
+        data_cfg['amp_neg_path'],
+        min_len=data_cfg.get('amp_min_len', 5),
+        max_len=data_cfg.get('amp_max_len', 50),
+        entity_label='AMP training negatives',
+    )
+    cpp_training_neg_seqs = load_negative_sequences(
+        data_cfg['cpp_neg_path'],
+        min_len=data_cfg.get('cpp_min_len', 5),
+        max_len=data_cfg.get('cpp_max_len', 30),
+        entity_label='CPP training negatives',
+    )
 
     score_df = compare_score_distributions(
         generated_seqs=generated_seqs_all[:500],
         training_pos_seqs=amp_training_seqs,
-        predict_amp=predict_amp,
-        predict_cpp=predict_cpp,
+        amp_training_neg_seqs=amp_training_neg_seqs,
+        cpp_training_neg_seqs=cpp_training_neg_seqs,
+        predict_amp=predict_amp_cal,
+        predict_cpp=predict_cpp_cal,
         output_path=os.path.join(output_dir, 'score_comparison.csv'),
     )
 
+    # RAW-scale comparison — the diagnostic readout for whether generation
+    # is actually working. compare_score_distributions() includes a random
+    # baseline at the training-length distribution; on the raw scale,
+    # (generated_mean − random_mean) clearly positive means the generator
+    # is producing sequences the classifier's raw discriminative signal
+    # separates from noise — a calibration problem, not a generator
+    # problem. If that gap is ~0 on the raw scale too, raw steering can't
+    # fix generation: the classifier's raw signal itself doesn't separate
+    # generated from random, which points at classifier signal strength /
+    # data scale rather than calibration.
+    score_df_raw = compare_score_distributions(
+        generated_seqs=generated_seqs_all[:500],
+        training_pos_seqs=amp_training_seqs,
+        amp_training_neg_seqs=amp_training_neg_seqs,
+        cpp_training_neg_seqs=cpp_training_neg_seqs,
+        predict_amp=predict_amp_raw,
+        predict_cpp=predict_cpp_raw,
+        output_path=os.path.join(output_dir, 'score_comparison_raw.csv'),
+    )
+
+    # FIX (Task D): novelty must be measured on the FINAL candidate set
+    # (post-filter, post-diversity — what actually ships in candidates.csv),
+    # not the pre-filter `candidates` pool. Reporting novelty on the
+    # unfiltered pool describes sequences the user never sees.
+    final_candidate_seqs = [d['sequence'] for d in diverse]
+
     novelty = novelty_report(
-        generated_seqs=generated_seqs_all[:200],
-        training_seqs=amp_training_seqs,
+        generated_seqs=final_candidate_seqs,
+        training_seqs=combined_gen_seqs,
         output_path=os.path.join(output_dir, 'novelty_report.json'),
     )
 

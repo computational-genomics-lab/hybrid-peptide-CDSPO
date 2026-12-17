@@ -8,27 +8,58 @@ seed: 42
 
 # ---------------------------------------------------------------------------
 # Data paths  (replace with absolute paths to your files)
+#
+# The curated datasets are deposited at:
+#   https://doi.org/10.5281/zenodo.21704606
+# Row counts below are the expected sizes — check them after download.
 # ---------------------------------------------------------------------------
 data:
-  # Positive AMP sequences (xlsx with 'SeqID', 'Sequence' columns)
-  amp_pos_path: /path/to/positive/AMP/dataset
-  # Real non-AMP negatives from UniProt cytosolic/non-secretory proteins
-  # Expected columns: 'Sequence'  (label inferred as 0)
-  amp_neg_path: /path/to/negative/AMP/dataset
-  # CPP dataset — CellPPD format (ALL rows are experimentally validated CPPs)
-  # The predictor-output columns in this file are ignored.
-  cpp_path: /path/to/positive/CPP/dataset
-  # Real non-CPP negatives — REQUIRED (same reasoning as amp_neg_path).
-  # The CellPPD predictor output is NOT usable as a negative label source.
-  # Recommended: CPPsite 2.0 non-CPP set (https://crdd.osdd.net/raghava/cppsite/)
-  cpp_neg_path: /path/to/negative/CPP/dataset
+  # ---------------------------------------------------------------------
+  # CLASSIFIER training data (3:1 pos:neg curated split; do not rebalance
+  # further — see CORE DESIGN note below on why 3:1 is deliberate)
+  # ---------------------------------------------------------------------
+  # AMP positives — v1, 1,005 sequences, one column 'sequence'.
+  # v1 is the set behind all published results. A v2 refinement
+  # (964 sequences, rule-based MIC <= 4 ug/mL in >= 8 species) is in the
+  # data deposit but no published result uses it — see the deposit README.
+  amp_pos_path: /path/to/data/v1_amp_pos_clf.csv
+  # AMP negatives — 335 sequences. DBAASP peptides, MIC >=256 ug/mL against
+  # >=3 species, 100% experimentally measured. NOT UniProt-derived — do not
+  # substitute or supplement with UniProt cytosolic proteins; that source
+  # was evaluated and rejected (see CORE DESIGN note below).
+  amp_neg_path: /path/to/data/amp_neg_clf.csv
+  # CPP positives — 651 sequences, one column 'sequence'
+  cpp_path: /path/to/data/cpp_pos_clf.csv
+  # CPP negatives — 217 sequences: 42 benchmark non-CPPs + 175 UniProt
+  # chain-derived (19% experimental overall). Built by process_negatives.py.
+  # Do NOT substitute CPPsite 2.0's non-CPP set — it was evaluated and
+  # rejected (randomly generated from Swiss-Prot, not experimentally
+  # validated non-CPPs).
+  cpp_neg_path: /path/to/data/cpp_neg_clf.csv
 
-  # Sequence quality filters
-  min_len: 5
-  max_len: 60
+  # ---------------------------------------------------------------------
+  # GENERATOR (CVAE) training data — DIFFERENT from the classifier positives
+  # above. Full HemoPI2-filtered positive pool, not the 3:1-matched subset.
+  # CORE DESIGN: classifier and generator must NOT share a positive set.
+  # At 27:1 (using the full pool for the classifier) the AMP classifier
+  # scored random peptides 0.862 (non-discriminative). 3:1 is the regime
+  # where the CPP classifier is known to work (0.392). The generator has
+  # no such constraint and benefits from maximum sequence diversity.
+  # ---------------------------------------------------------------------
+  amp_gen_path: /path/to/data/amp_generator_positives.csv   # 9,205 sequences
+  cpp_gen_path: /path/to/data/cpp_generator_positives.csv   # 652 sequences
+
+  # Sequence quality filters — AMP and CPP have different natural length
+  # ranges (CPPs are short translocation peptides; AMPs run longer).
+  # Applied identically to classifier and generator loading for each class.
+  amp_min_len: 5
+  amp_max_len: 50
+  cpp_min_len: 5
+  cpp_max_len: 30
   canonical_only: true
 
-  # Split fractions (train / val / test)
+  # Split fractions (train / val / test) — applies to classifier datasets only.
+  # The generator pool is not split; see CORE DESIGN note in training/train.py.
   val_frac: 0.15
   test_frac: 0.15
 
